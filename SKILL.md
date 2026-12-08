@@ -28,9 +28,10 @@ CI 리뷰 봇이 push 의 추가된 줄을 공통 규칙으로 검사해 High �
 3. 저장소 루트에서 검사한다.
    - 커밋 전 변경: `python3 -I ~/.claude/skills/unity-code-guard/scripts/check_unity_code.py`
    - 브랜치 전체·push 전: `python3 -I ~/.claude/skills/unity-code-guard/scripts/check_unity_code.py --base origin/main`(push 범위면 원격 브랜치)
-4. `ERROR` 를 0 으로 만든다. `LINQ 호출 의심` 이 `List<T>` 인스턴스 메서드(`Contains`·`ToArray`·`Reverse`·`Find`)면 오탐이다. `using System.Linq;` 를 지우고 컴파일되면 확정이다.
-5. `WARN` 은 해당 줄의 실행 빈도를 보고 판단한다. 남기면 이유를 최종 보고에 한 줄로 쓴다.
-6. 컴파일을 확인하고, claude2 리뷰 요청에 검사 결과(ERROR·WARN 수와 남긴 WARN 이유)를 넣는다.
+4. `ERROR` 를 0 으로 만든다. `MISSING` 은 검사가 실패한 것이라 통과가 아니다.
+5. `LINQ_TYPE`(`Contains`·`ToArray`·`Reverse`·`Append`·`Prepend`)은 수신자 형식을 직접 확인해 끝낸다. 배열·`IEnumerable` 이면 LINQ 라 바꾸고, `List<T>`·`StringBuilder` 인스턴스면 남긴다.
+6. 나머지 `WARN` 은 해당 줄의 실행 빈도를 보고 판단한다. 남기면 이유를 최종 보고에 한 줄로 쓴다.
+7. 컴파일을 확인하고, claude2 리뷰 요청에 검사 결과(ERROR·WARN 수와 남긴 WARN 이유)를 넣는다.
 
 ## 범위
 
@@ -40,4 +41,4 @@ CI 리뷰 봇이 push 의 추가된 줄을 공통 규칙으로 검사해 High �
 
 ## 스크립트 한계
 
-정규식 검사라 형식을 모른다. 프레임 경로 판정은 들여쓰기로 찾은 바깥 메서드 이름만 본다(Update 에서 부르는 다른 메서드 안은 못 본다). 자체 검사: `check_unity_code.py --self-test`.
+정규식 검사라 형식과 오버로드를 모른다. `ERROR 0` 은 Project Auditor 통과와 같지 않다. 프레임 경로 판정은 줄이 속한 메서드 이름만 본다(Update 에서 부르는 다른 메서드, 틱 서비스에 등록한 람다 안은 못 본다). 참조 형식 `new`(PAC2002)·박싱(PAC2000)·클로저 캡처(PAC2003)는 컬렉션·배열 생성만 잡는다. 이런 경로를 바꿨으면 표를 보고 직접 확인하고, 프로젝트에 `com.unity.project-auditor` 가 있으면 Code 분석을 돌린다. 자체 검사: `check_unity_code.py --self-test`.

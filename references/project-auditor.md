@@ -49,7 +49,7 @@
 
 | ID | 패턴 | 해결 |
 |---|---|---|
-| PAC0001·0002·0005·0006·0122~0128 | `GetPixels`·`GetPixels32`(배열 미제공) | `GetPixels32(buffer)`, `GetRawTextureData()` |
+| PAC0001·0002·0005·0006·0122~0128 | `GetPixels`·`GetPixels32` | 프레임 밖에서 1회 읽어 캐시. 형식이 맞으면 `GetPixelData<T>`·`GetRawTextureData<T>`(NativeArray). 버퍼 오버로드는 `WebCamTexture.GetPixels32(Color32[])` 에만 있다 |
 | PAC0052~0055 | `SetPixels` | `SetPixels32`·`GetRawTextureData` 후 `Apply` |
 | PAC0132~0135·0121 | `EncodeToPNG/JPG/TGA/EXR`·`PackTextures` | 프레임 경로 밖에서 1회 |
 | PAC0037 | `ImageConversion.LoadImage` | CPU 사본이 필요 없으면 `markNonReadable: true` |
@@ -79,14 +79,15 @@
 
 | LINQ | 바꾸는 법 | 함정 |
 |---|---|---|
-| `OrderBy(...).ThenBy(...)` | `List<T>.Sort(Comparison)` | `OrderBy` 는 안정 정렬, `List.Sort` 는 불안정. 동순위가 남으면 원래 인덱스를 마지막 키로 넣거나 삽입 정렬 |
+| `OrderBy(...).ThenBy(...)` | `List<T>.Sort(Comparison)` | `OrderBy` 는 안정 정렬, `List.Sort` 는 불안정. 동순위가 남으면 원래 인덱스를 마지막 키로 넣거나 삽입 정렬. 키는 정렬 전에 한 번 계산한다(LINQ 도 원소당 1번). 실수 비교는 `>` 대신 `CompareTo` 로 해서 NaN 순서를 맞춘다 |
 | `Select(f).ToArray()` | `new T[n]` + for | |
 | `Where(p).ToList()` | `new List<T>()` + foreach + Add | `List<T>.ToArray()` 는 LINQ 가 아니다 |
 | `Any(p)`·`All(p)` | 조기 반환하는 for, 또는 `List.Exists`·`Array.Exists`·`Array.TrueForAll` | |
 | `Contains(x)` (배열) | `Array.IndexOf(arr, x) >= 0` | `List<T>.Contains`·`HashSet.Contains` 는 LINQ 가 아니다 |
 | `SequenceEqual` | 길이 비교 + for | null 처리 순서를 원래와 맞춘다 |
 | `Concat(b).ToArray()` | `new T[a.Length + b.Length]` + `Array.Copy` 2번 | |
-| `Max()`·`Min()`·`Sum()` | for 누적 | 빈 시퀀스에서 LINQ 는 예외를 던진다. 바꾼 뒤 빈 입력 동작을 맞춘다 |
+| `Max()`·`Min()`·`Average()` | for 누적 | 값 형식의 빈 시퀀스에서 예외를 던진다. 바꾼 뒤 빈 입력 동작을 맞춘다 |
+| `Sum()` | for 누적 | 빈 시퀀스면 0 을 돌려준다(예외 없음) |
 | `Cast<int>()` (`Enum.GetValues`) | `(int[])Enum.GetValues(typeof(E))` 또는 for | |
 | `arr.ToArray()` (복사) | `(T[])arr.Clone()` | |
 | `First(p)`·`FirstOrDefault(p)` | for + 조기 반환 | `First` 는 없으면 예외. 원래 의미 유지 |
