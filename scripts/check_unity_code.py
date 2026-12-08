@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import codecs
+import functools
 import re
 import subprocess
 import sys
@@ -22,6 +23,12 @@ LINQ_CALL = re.compile(
     r"ElementAt|ElementAtOrDefault|Contains|Append|Prepend|AsEnumerable|Chunk)\s*(<[^>()]*>)?\s*\(")
 STATEMENT_END = re.compile(r"[;{}]\s*$")
 AMBIGUOUS_LINQ = {"Contains", "ToArray", "Reverse", "Append", "Prepend"}
+LINQ_FIX = "for/foreach 와 명시적 컬렉션으로 바꾼다"
+ATTRIBUTES = re.compile(r"\s*((?:\[[^\]]*\]\s*)*)")
+CONDITIONAL = re.compile(r"\bConditional(?:Attribute)?\s*\(\s*([^)]*?)\s*\)")
+DEV_SYMBOLS = {'"UNITY_EDITOR"', '"DEVELOPMENT_BUILD"'}
+LOG_RULES = {"DEBUG_LOG", "DEBUG_WARN"}
+LITERAL = re.compile(r'\'(?:\\.|[^\'\\])\'|@"(?:[^"]|"")*"|"(?:\\.|[^"\\])*"')
 
 STATIC_RECEIVERS = {"Math", "Mathf", "MathF", "math", "string", "String", "Array", "Enum", "Path", "File", "Directory",
                     "Task", "Interlocked", "Convert", "BitConverter", "Buffer", "Regex", "Vector2", "Vector3", "Vector4",
@@ -105,7 +112,7 @@ def git(args, cwd):
 
 def excluded(path):
     norm = "/" + path.replace("\\", "/")
-    return (not path.endswith(".cs") or any(d in norm for d in EXCLUDED_DIRS)
+    return (not path.endswith(".cs") or "/." in norm or any(d in norm for d in EXCLUDED_DIRS)
             or "cheat" in Path(path).name.lower() or Path(path).name.endswith("Tests.cs"))
 
 
@@ -129,26 +136,23 @@ def parse_diff(diff):
             path = header_path(raw)
         elif (hunk := HUNK.match(raw)):
             line, in_hunk = int(hunk.group(1)), True
-        elif in_hunk and path and raw.startswith("+"):
-            result.setdefault(path, set()).add(line)
+        elif in_hunk and raw[:1] in ("+", " "):
+            if path and raw[0] == "+":
+                result.setdefault(path, set()).add(line)
             line += 1
     return result
 
 
 def added_lines(base, root):
-    result = parse_diff(git(["diff", "-U0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/",
-                             "--diff-filter=AMR", base, "--", "*.cs"], root))
-    for path in git(["ls-files", "-z", "--others", "--exclude-standard", "--", "*.cs"], root).split("\0"):
-        if not path:
-            continue
-        count = len((Path(root) / path).read_text(encoding="utf-8", errors="replace").splitlines())
-        result[path] = set(range(1, count + 1))
-    return result
+    tracked = parse_diff(git(["diff", "--merge-base", "-U0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff",
+                              "--src-prefix=a/", "--dst-prefix=b/", "--diff-filter=AMR", base, "--", "*.cs"], root))
+    untracked = git(["ls-files", "-z", "--others", "--exclude-standard", "--", "*.cs"], root).split("\0")
+    return {**tracked, **{path: None for path in untracked if path}}
 
 
+@functools.lru_cache(maxsize=1024)
 def strip_code(line):
-    line = re.sub(r'@"(?:[^"]|"")*"|"(?:\\.|[^"\\])*"', '""', line)
-    return re.sub(r"//.*$", "", line)
+    return re.sub(r"//.*$", "", LITERAL.sub(lambda match: match.group(0)[-1] * 2, line))
 
 
 def linq_call(code):
@@ -177,21 +181,34 @@ def expression_body(code):
     return None
 
 
-def enclosing_method(lines, index):
-    if own := expression_body(strip_code(lines[index])):
-        return own[0]
-    indent = len(lines[index]) - len(lines[index].lstrip())
-    for i in range(index - 1, -1, -1):
-        text = lines[i]
-        if text.strip() in ("", "{"):
+def parent_lines(lines):
+    parents, stack = [], []
+    for index, text in enumerate(lines):
+        bare = text.strip()
+        if bare in ("", "{") or bare.startswith("#"):
+            parents.append(None)
             continue
-        own = len(text) - len(text.lstrip())
-        if own < indent:
-            indent = own
-            match = METHOD_SIG.match(text) or SIG_HEAD.match(text)
-            if match and not CONTROL.match(text):
-                return match.group(1)
-    return None
+        indent = len(text) - len(text.lstrip())
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        parents.append(stack[-1][1] if stack else None)
+        stack.append((indent, index))
+    return parents
+
+
+def log_wrapper(lines, at):
+    heads = [ATTRIBUTES.findall(lines[at])[0]]
+    for above in range(at - 1, -1, -1):
+        attribute = ATTRIBUTES.fullmatch(lines[above])
+        code = strip_code(lines[above]).strip()
+        if attribute and attribute.group(1):
+            heads.append(attribute.group(1))
+        elif code:
+            if not STATEMENT_END.search(code):
+                return False
+            break
+    symbols = CONDITIONAL.findall("".join(heads))
+    return bool(symbols) and set(symbols) <= DEV_SYMBOLS
 
 
 def empty_lifecycle(lines, index):
@@ -215,40 +232,60 @@ def statement_code(lines, index, limit=8):
     end = index
     while end + 1 < len(lines) and end - index < limit and not STATEMENT_END.search(strip_code(lines[end]).strip()):
         end += 1
-    return " ".join(strip_code(lines[i]).strip() for i in range(start, end + 1))
+    return start, end, " ".join(strip_code(lines[i]).strip() for i in range(start, end + 1))
 
 
-def scan_file(path, text, changed):
+def scan_file(path, text, changed=None):
     lines = text.splitlines()
+    parents = parent_lines(lines)
+    owners = {}
+
+    def owner(at):
+        chain = []
+        while at is not None and at not in owners:
+            chain.append(at)
+            match = METHOD_SIG.match(lines[at]) or SIG_HEAD.match(lines[at])
+            if match and not CONTROL.match(lines[at]):
+                owners[at] = (match.group(1), log_wrapper(lines, at))
+            else:
+                at = parents[at]
+        found = owners.get(at, (None, False))
+        owners.update((line, found) for line in chain)
+        return found
+
     has_linq = any(LINQ_USING.match(l) for l in lines)
-    findings = []
-    for number in sorted(changed):
+    findings, covered = [], {}
+    for number in (range(1, len(lines) + 1) if changed is None else sorted(changed)):
         if number > len(lines):
             continue
-        raw = lines[number - 1]
-        code = strip_code(raw)
+        code = strip_code(lines[number - 1])
         if not code.strip():
             continue
-        method = enclosing_method(lines, number - 1)
+        sig = expression_body(code)
+        method, wrapper = (sig[0], log_wrapper(lines, number - 1)) if sig else owner(parents[number - 1])
         frame = bool(method and FRAME_METHODS.match(method))
         where = f" [{method}]" if method else ""
         if LINQ_USING.match(code) or LINQ_QUALIFIED.search(code):
-            findings.append(("ERROR", number, "LINQ", "System.Linq 추가(CI 공통 규칙, PAC1000)", "for/foreach 와 명시적 컬렉션으로 바꾼다"))
-        elif has_linq and (call := linq_call(statement_code(lines, number - 1))):
-            name, certain = call
-            if certain:
-                findings.append(("ERROR", number, "LINQ", f"LINQ 호출 '.{name}('(using System.Linq 있는 파일)",
-                                 "for/foreach 로 바꾼다"))
-            else:
-                findings.append(("WARN", number, "LINQ_TYPE", f"'.{name}(' 은 수신자 형식에 따라 LINQ 다",
-                                 "배열·IEnumerable 이면 LINQ 라 바꾼다(arr.Clone()·Array.IndexOf). List·StringBuilder 인스턴스면 무관"))
+            findings.append(("ERROR", number, "LINQ", "System.Linq 추가(CI 공통 규칙, PAC1000)", LINQ_FIX))
+        elif has_linq:
+            start, end, statement = statement_code(lines, number - 1)
+            call = linq_call(statement)
+            seen = call and covered.get(call, -1) >= start
+            if call:
+                covered[call] = end
+            if call and not seen:
+                name, certain = call
+                if certain:
+                    findings.append(("ERROR", number, "LINQ", f"LINQ 호출 '.{name}('(using System.Linq 있는 파일)", LINQ_FIX))
+                else:
+                    findings.append(("WARN", number, "LINQ_TYPE", f"'.{name}(' 은 수신자 형식에 따라 LINQ 다",
+                                     "배열·IEnumerable 이면 LINQ 라 바꾼다(arr.Clone()·Array.IndexOf). List·StringBuilder 인스턴스면 무관"))
         for rule, pattern, message, fix in ALWAYS:
-            if pattern.search(code):
+            if pattern.search(code) and not (wrapper and rule in LOG_RULES):
                 findings.append(("ERROR", number, rule, message, fix))
         for rule, pattern, message, fix in WARN_ALWAYS:
-            if pattern.search(code):
+            if pattern.search(code) and not (wrapper and rule in LOG_RULES):
                 findings.append(("ERROR" if frame else "WARN", number, rule, message + where, fix))
-        sig = expression_body(code)
         body = code[sig[1]:] if sig else code
         for rule, pattern, message, fix in HOT:
             if frame and pattern.search(body):
@@ -299,6 +336,39 @@ def self_test():
         "    void SendMessage(string text) { }",
         "    var q = items.Where",
         "        (x => x.Active);",
+        "    void OnTriggerStay(Collider other)",
+        "    {",
+        "#if UNITY_EDITOR",
+        "        var c = new List<int>();",
+        "#endif",
+        "        if (ch == '\"') Debug.Log(\"a\" + '\"');",
+        "    }",
+        "    [Conditional(\"UNITY_EDITOR\"), Conditional(\"DEVELOPMENT_BUILD\")]",
+        "    public static void Info(string message) => Debug.Log(message);",
+        "    [Conditional(\"UNITY_EDITOR\")]",
+        "    static void Warn(string message)",
+        "    {",
+        "        Debug.LogWarning(message);",
+        "        Debug.Log(message);",
+        "    }",
+        "    [Conditional(\"UNITY_EDITOR\")] static void EditorLog() => Debug.Log(\"editor\");",
+        "    static void RuntimeLog() => Debug.Log(\"runtime\");",
+        "    [Conditional(\"UNITY_EDITOR\"), Conditional(\"TRACE\")]",
+        "    static void TraceLog(string message) => Debug.Log(message);",
+        "    [Conditional(\"TRACE\")]",
+        "",
+        "    /// doc",
+        "    [Conditional(\"UNITY_EDITOR\")]",
+        "    static void SplitLog(string message) => Debug.Log(message);",
+        "",
+        "    /// doc",
+        "    [Conditional(\"UNITY_EDITOR\")]",
+        "    static void DocLog(string message) => Debug.Log(message);",
+        "#if TRACE_LOG",
+        "    [Conditional(\"TRACE\")]",
+        "#endif",
+        "    [Conditional(\"UNITY_EDITOR\")]",
+        "    static void GuardedLog(string message) => Debug.Log(message);",
         "}",
     ])
     lines = sample.splitlines()
@@ -314,7 +384,7 @@ def self_test():
     assert next(f for f in got if f[3] == "DEBUG_WARN")[1] == "WARN", got
     assert (19, "SENDMESSAGE") in rules, got
     assert (20, "LINQ_TYPE") in rules and (20, "LINQ") not in rules, got
-    assert (22, "LINQ") in rules, got
+    assert (21, "LINQ") in rules and (22, "LINQ") not in rules, got
     assert (25, "PHYSICS_ALLOC") in rules, got
     assert (26, "LAMBDA") not in rules, got
     assert (29, "ARRAY_NEW") in rules and (30, "PHYSICS_ALLOC") not in rules and (31, "COLLECTION_NEW") in rules, got
@@ -323,31 +393,47 @@ def self_test():
     alias = "using L = System.Linq.Enumerable;\nclass B {\n    void M() { var r = L.Where(items, x => x); }\n}"
     assert {(f[2], f[3]) for f in scan_file("B.cs", alias, {3})} >= {(3, "LINQ")}
     assert (39, "LINQ") in {(f[2], f[3]) for f in scan_file("A.cs", sample, {39})}, "argument line only"
+    assert (43, "COLLECTION_NEW") in rules and (45, "DEBUG_LOG") in rules, got
+    assert got == scan_file("A.cs", sample), "untracked file scans every line"
+    assert not {(48, "DEBUG_LOG"), (52, "DEBUG_WARN"), (53, "DEBUG_LOG"), (55, "DEBUG_LOG")} & rules, got
+    assert (56, "DEBUG_LOG") in rules and (58, "DEBUG_LOG") in rules, got
+    assert (63, "DEBUG_LOG") in rules and (67, "DEBUG_LOG") not in rules and (72, "DEBUG_LOG") in rules, got
+    chain = ("using System.Linq;\nclass C {\n    void M()\n    {\n        var q = items\n            .Where(x =>\n"
+             + "                x.A &&\n" * 7 + "                x.B);\n    }\n}")
+    assert [f[2] for f in scan_file("C.cs", chain, {5, 14}) if f[3] == "LINQ"] == [5], "long statement once"
+    deep = ("class D {\n    void Update()\n    {\n" + "".join(" " * (8 + i) + "//\n" for i in range(1500))
+            + " " * 1600 + "var l = new List<int>();\n    }\n}")
+    assert (1504, "COLLECTION_NEW") in {(f[2], f[3]) for f in scan_file("D.cs", deep, {1504})}, "deep nesting"
     diff = "\n".join(["diff --git a/X.cs b/X.cs", "--- a/X.cs", "+++ b/X.cs", "@@ -3,0 +4,2 @@", "+++ i;", "+Debug.Log(1);",
                       "diff --git a/A B.cs b/A B.cs", "--- a/A B.cs\t", "+++ b/A B.cs\t", "@@ -1,0 +2 @@", "+x",
-                      'diff --git "a/\\354\\227\\220.cs" "b/\\354\\227\\220.cs"', '+++ "b/\\354\\227\\220.cs"', "@@ -0,0 +1 @@", "+y"])
-    assert parse_diff(diff) == {"X.cs": {4, 5}, "A B.cs": {2}, "\uc5d0.cs": {1}}, parse_diff(diff)
+                      'diff --git "a/\\354\\227\\220.cs" "b/\\354\\227\\220.cs"', '+++ "b/\\354\\227\\220.cs"', "@@ -0,0 +1 @@", "+y",
+                      "diff --git a/Y.cs b/Y.cs", "--- a/Y.cs", "+++ b/Y.cs", "@@ -10,3 +10,3 @@", "-a", "+b", " keep", "-c", "+d"])
+    assert parse_diff(diff) == {"X.cs": {4, 5}, "A B.cs": {2}, "\uc5d0.cs": {1}, "Y.cs": {10, 12}}, parse_diff(diff)
     assert excluded("Assets/Game/Editor/Tool.cs") and excluded("Assets/UI/Cheats/CheatMenu.cs")
+    assert excluded(".claude/skills/tool/Gen.cs")
     assert not excluded("Assets/Game/Hunt/HuntField.cs")
     print("self-test ok")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Unity 런타임 C# 의 바뀐 줄에서 금지 패턴을 찾는다")
-    parser.add_argument("--base", default="HEAD", help="비교 기준 ref (기본 HEAD = 커밋 안 한 변경, 예: origin/main)")
-    parser.add_argument("--root", default=".", help="git 저장소 루트")
+    parser.add_argument("--base", default="HEAD", help="비교 기준 ref. 기준과 갈라진 지점부터 본다 (기본 HEAD = 커밋 안 한 변경, 예: @{u}, origin/main)")
+    parser.add_argument("--root", default=".", help="git 저장소 안의 경로")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
         self_test()
         return 0
-    root = git(["rev-parse", "--show-toplevel"], args.root).strip()
-    findings = []
     try:
+        root = git(["rev-parse", "--show-toplevel"], args.root).strip()
         changes = added_lines(args.base, root)
+    except subprocess.CalledProcessError as error:
+        print(f"ERROR git 실패: {error.stderr.strip()}")
+        return 1
     except ValueError as error:
         print(f"ERROR 해석할 수 없는 diff 헤더: {error}")
         return 1
+    findings = []
     for path, changed in sorted(changes.items()):
         if excluded(path):
             continue
@@ -355,9 +441,11 @@ def main():
         if not full.is_file():
             findings.append((path, "ERROR", 0, "MISSING", "변경 목록의 파일을 읽지 못했다", "경로 파싱을 확인한다"))
             continue
-        findings += scan_file(path, full.read_text(encoding="utf-8", errors="replace"), changed)
-    for path, level, number, rule, message, fix in findings:
-        print(f"{level} {path}:{number} [{rule}] {message} -> {fix}")
+        findings += scan_file(path, full.read_text(encoding="utf-8-sig", errors="replace"), changed)
+    for path, level, number, rule, message, _ in findings:
+        print(f"{level} {path}:{number} [{rule}] {message}")
+    for rule, fix in {f[3]: f[5] for f in findings}.items():
+        print(f"해결 [{rule}] {fix}")
     errors = sum(1 for f in findings if f[1] == "ERROR")
     print(f"ERROR {errors}, WARN {len(findings) - errors} (base {args.base})")
     return 1 if errors else 0

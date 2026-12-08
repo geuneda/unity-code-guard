@@ -23,12 +23,13 @@ CI 리뷰 봇이 push 의 추가된 줄을 공통 규칙으로 검사해 High �
 
 ## 절차
 
-1. 코드를 쓰기 전에 프로젝트 로거를 찾는다: `grep -rn 'Conditional("UNITY_EDITOR")\|ModuleLogger' Assets --include='*.cs' | head`. 없으면 사용자에게 알리고 `[Conditional("UNITY_EDITOR"), Conditional("DEVELOPMENT_BUILD")]` 래퍼 하나를 만든다.
-2. 위 금지 목록을 지켜 코드를 쓴다. 컬렉션 처리는 처음부터 for/foreach 로 쓴다.
-3. 저장소 루트에서 검사한다.
+1. 위 금지 목록을 지켜 코드를 쓴다. 컬렉션 처리는 처음부터 for/foreach 로 쓴다.
+2. 로그를 넣을 때만 먼저 프로젝트 로거를 찾는다: `git grep -nE -A3 'Conditional\("(UNITY_EDITOR|DEVELOPMENT_BUILD)"\)|ModuleLogger' -- '*.cs' | grep -iE 'void \w*(log|info|warn|debug|trace)\w*\(|ModuleLogger' | head -5`. 결과가 없으면 고치는 파일 주변 코드가 쓰는 로그 호출을 확인한다. 그래도 없으면 사용자에게 알리고 `[Conditional("UNITY_EDITOR"), Conditional("DEVELOPMENT_BUILD")]` 래퍼 하나를 만든다. 이 두 심볼만 붙은 `[Conditional]` 메서드 안의 `Debug.Log` 는 검사가 허용한다. 래퍼 본문은 `=>` 나 여러 줄 블록으로 쓴다(한 줄 `{ }` 본문은 허용 판정을 못 한다).
+3. 저장소 안에서 검사한다.
    - 커밋 전 변경: `python3 -I ~/.claude/skills/unity-code-guard/scripts/check_unity_code.py`
-   - 브랜치 전체·push 전: `python3 -I ~/.claude/skills/unity-code-guard/scripts/check_unity_code.py --base origin/main`(push 범위면 원격 브랜치)
-4. `ERROR` 를 0 으로 만든다. `MISSING` 은 검사가 실패한 것이라 통과가 아니다.
+   - 커밋한 변경·push 전: 같은 명령에 `--base '@{u}'`. 업스트림이 없으면 `--base origin/main` 처럼 대상 브랜치를 준다. 기준과 갈라진 지점 이후의 추가 줄을 본다. 작업 트리를 읽으므로 변경을 모두 커밋한 뒤 돌린다.
+   - 출력: `ERROR|WARN 경로:줄 [규칙] 설명`, 규칙별 `해결` 한 줄, 마지막 줄에 합계. 여러 줄 문장에서 같은 LINQ 호출은 바뀐 첫 줄에 한 번만 나온다.
+4. `ERROR` 를 0 으로 만든다. `MISSING`·`git 실패` 는 검사가 실패한 것이라 통과가 아니다.
 5. `LINQ_TYPE`(`Contains`·`ToArray`·`Reverse`·`Append`·`Prepend`)은 수신자 형식을 직접 확인해 끝낸다. 배열·`IEnumerable` 이면 LINQ 라 바꾸고, `List<T>`·`StringBuilder` 인스턴스면 남긴다.
 6. 나머지 `WARN` 은 해당 줄의 실행 빈도를 보고 판단한다. 남기면 이유를 최종 보고에 한 줄로 쓴다.
 7. 컴파일을 확인하고, claude2 리뷰 요청에 검사 결과(ERROR·WARN 수와 남긴 WARN 이유)를 넣는다.
@@ -36,7 +37,7 @@ CI 리뷰 봇이 push 의 추가된 줄을 공통 규칙으로 검사해 High �
 ## 범위
 
 - 검사 대상은 추가·수정한 줄이다. 건드리지 않은 기존 코드의 위반은 고치지 않고 보고에 "기존 위반 n건"으로만 쓴다. 단, 고치는 줄에 있던 LINQ 는 같이 바꾼다.
-- 제외: `Editor`·`Tests`·`Test`·`Plugins`·`ThirdParty`·`Samples` 폴더, 파일명에 `cheat`, `*Tests.cs`, 패키지 캐시.
+- 제외: `Editor`·`Tests`·`Test`·`Plugins`·`ThirdParty`·`Samples` 폴더, `.` 으로 시작하는 폴더(`.claude` 등), 파일명에 `cheat`, `*Tests.cs`, 패키지 캐시.
 - LINQ 를 for 로 바꿀 때 동작을 바꾸지 않는다: 순서(안정 정렬), 빈 입력 처리, 예외 여부, double 누적 순서를 원래와 같게 둔다.
 
 ## 스크립트 한계
